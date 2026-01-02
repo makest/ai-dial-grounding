@@ -57,7 +57,16 @@ class TokenTracker:
 #TODO:
 # 1. Create AzureChatOpenAI client
 #    hint: api_version set as empty string if you gen an error that indicated that api_version cannot be None
+llm = AzureChatOpenAI(
+    azure_endpoint=DIAL_URL,
+    deployment_name="gpt-4o",
+    openai_api_key=SecretStr(API_KEY),
+    api_version="",
+    temperature=0,
+    model_name="gpt-4o",
+)
 # 2. Create TokenTracker
+token_tracker = TokenTracker()
 
 def join_context(context: list[dict[str, Any]]) -> str:
     #TODO:
@@ -67,7 +76,14 @@ def join_context(context: list[dict[str, Any]]) -> str:
     #   name: John
     #   surname: Doe
     #   ...
-    raise NotImplementedError
+    joined = ""
+    for user in context:
+        joined += "User:\n"
+        for key, value in user.items():
+            joined += f"  {key}: {value}\n"
+        joined += "\n"
+    return joined
+
 
 
 async def generate_response(system_prompt: str, user_message: str) -> str:
@@ -80,8 +96,17 @@ async def generate_response(system_prompt: str, user_message: str) -> str:
     # 4. Add tokens to `token_tracker`
     # 5. Print response content and `total_tokens`
     # 5. return response content
-    raise NotImplementedError
-
+    messages = [
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=user_message)
+    ]
+    response = await llm.ainvoke(messages)
+    usage = response.response_metadata.get('token_usage', {})
+    total_tokens = usage.get('total_tokens', 0)
+    token_tracker.add_tokens(total_tokens)
+    print(f"Response content: {response.content}")
+    print(f"Total tokens used in this response: {total_tokens}\n")
+    return response.content
 
 async def main():
     print("Query samples:")
@@ -93,23 +118,49 @@ async def main():
 
         #TODO:
         # 1. Get all users (use UserClient)
+        user_client = UserClient()
+        all_users = user_client.get_all_users()
         # 2. Split all users on batches (100 users in 1 batch). We need it since LLMs have its limited context window
+        batch_size = 100
+        user_batches = [all_users[i:i + batch_size] for i in range(0, len(all_users), batch_size)]
+        print(f"Total user batches created: {len(user_batches)}")
         # 3. Prepare tasks for async run of response generation for users batches:
         #       - create array tasks
         #       - iterate through `user_batches` and call `generate_response` with these params:
         #           - BATCH_SYSTEM_PROMPT (system prompt)
         #           - User prompt, you need to format USER_PROMPT with context from user batch and user question
+        tasks = []
+        for batch in user_batches:
+            context_str = join_context(batch)
+            user_prompt = USER_PROMPT.format(context=context_str, query=user_question)
+            tasks.append(generate_response(BATCH_SYSTEM_PROMPT, user_prompt))
         # 4. Run task asynchronously, use method `gather` form `asyncio`
+        results = await asyncio.gather(*tasks)
+        print("\n--- Processing search results ---")
         # 5. Filter results on 'NO_MATCHES_FOUND' (see instructions for BATCH_SYSTEM_PROMPT)
+        filtered_results = [result for result in results if result.strip() != "NO_MATCHES_FOUND"]
+        print(f"Filtered results count: {len(filtered_results)}")
         # 5. If results after filtration are present:
         #       - combine filtered results with "\n\n" spliterator
         #       - generate response with such params:
         #           - FINAL_SYSTEM_PROMPT (system prompt)
         #           - User prompt: you need to make augmentation of retrieved result and user question
+        if filtered_results:
+            combined_results = "\n\n".join(filtered_results)
+            final_user_prompt = f"## SEARCH RESULTS:\n{combined_results}\n\n## ORIGINAL QUERY:\n{user_question}"
+            print("\n--- Final Response ---\n")
+            final_response = await generate_response(FINAL_SYSTEM_PROMPT, final_user_prompt)
         # 6. Otherwise prin the info that `No users found matching`
+        else:
+            print("No users found matching the search criteria.")
         # 7. In the end print info about usage, you will be impressed of how many tokens you have used. (imagine if we have 10k or 100k users 😅)
-    raise NotImplementedError
-
+        usage_summary = token_tracker.get_summary()
+        print("\n--- Token Usage Summary ---")
+        print(f"Total tokens used: {usage_summary['total_tokens']}")
+        print(f"Total batches processed: {usage_summary['batch_count']}")
+        print(f"Tokens used per batch: {usage_summary['batch_tokens']}")
+    else:
+        print("No query provided. Exiting.")
 
 if __name__ == "__main__":
     asyncio.run(main())
