@@ -53,5 +53,63 @@ from task.user_client import UserClient
 # Implement such application as described on the `flow.png` with adaptive vector based grounding and 'lite' version of
 # output grounding (verification that such user exist and fetch full user info)
 
+def get_about_user(user: dict[str, Any]) -> str:
+  print(f"processing user {user}")
+  return f'"{user["id"]}": "{user["about_me"]}"'
 
+def get_embeddings(embeddings: AzureOpenAIEmbeddings, text: str) -> str:
+  print(f"creating embeddings for {text}")
+  vector = embeddings.embed_query(text)
+  return vector
 
+async def store_embeddings(store: Chroma, documents: list[Document], batch_size: int = 100) -> Any:
+  print(f"storing embeddings: {len(documents)}")
+  # 1. Split all `documents` on batches (100 documents in 1 batch). We need it since Embedding models have limited context window
+  document_batches = [documents[i:i + batch_size] for i in range(0, len(documents), batch_size)]
+  tasks = []
+  for batch in document_batches:
+    tasks.append(store.aadd_documents(documents=batch))
+  vectorstores = await asyncio.gather(*tasks)
+  return vectorstores
+
+async def main():
+  print("Query sample:")
+  print("  - I need people who love to go to mountains?")
+
+  embeddings = AzureOpenAIEmbeddings(
+      model="text-embedding-3-small-1",
+      azure_endpoint=DIAL_URL,
+      openai_api_key=SecretStr(API_KEY),
+      api_version="",
+      dimensions=384,
+  )
+  vector_store = Chroma(
+      collection_name="about_user",
+      embedding_function=embeddings,
+      persist_directory="./chroma_langchain_db",  # Where to save data locally, remove if not necessary
+  )
+
+  # load users from UserService
+  userClient = UserClient()
+  users = userClient.get_all_users()
+  # users = await userClient.get_user(0)
+  print(f"loaded {len(users)} users")
+
+  # transform to get only id and about and store generated embeddings
+  user_embeddings = list[Document]
+  for user in users:
+    user_about = get_about_user(user)
+    user_embedding = get_embeddings(embeddings, user_about)
+    user_embeddings.append[Document(user_embedding)]
+    
+  vectorstore = store_embeddings(vector_store, user_embeddings)
+
+  user_question = input("> ").strip()
+  print(f"User asked: {user_question}")
+  q_embedding = get_embeddings(embeddings, user_question)
+  search_result = vector_store.similarity_search_by_vector([q_embedding])
+  for result in search_result:
+    print(f"found document: {result}")
+
+if __name__ == "__main__":
+  asyncio.run(main())

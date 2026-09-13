@@ -7,6 +7,7 @@ from langchain_openai import AzureChatOpenAI
 from openai import BaseModel
 from pydantic import SecretStr, Field
 from task._constants import DIAL_URL, API_KEY
+from task.t1.no_grounding import join_context
 from task.user_client import UserClient
 
 #TODO:
@@ -61,30 +62,57 @@ USER_PROMPT = """## RAG CONTEXT:
 
 #TODO:
 # 1. Create AzureChatOpenAI client
+llm = AzureChatOpenAI(
+    azure_endpoint=DIAL_URL,
+    deployment_name="gpt-4o",
+    openai_api_key=SecretStr(API_KEY),
+    api_version="",
+    temperature=0,
+    model_name="gpt-4o",
+)
 # 2. Create UserClient
+user_client = UserClient()
 
 
 #TODO:
 # Now we need to create pydentic models that will be user for search and their JSON schema will be passed to LLM by
 # langchain. In response from LLM we expect to get response in such format (JSON by JSON Schema)
 # 1. SearchField class, extend StrEnum and has constants: name, surname, email
+class SearchField(StrEnum):
+    NAME = "name"
+    SURNAME = "surname"
+    EMAIL = "email"
+
 # 2. Create SearchRequest, extends pydentic BaseModel and has such fields:
 #       - search_field (enum from above), also you can provide its `description` that will be provided with JSON Schema
 #         to LLM that model will be better understand what you expect there
 #       - search_value, its string, sample what we expect here is some name, surname or email to make search
+class SearchRequest(BaseModel):
+    search_field: SearchField = Field(..., description="The field to search on (name, surname, or email).")
+    search_value: str = Field(..., description="The value to search for in the specified field.")
+
 # 3. Create SearchRequests, extends pydentic BaseModel and has such fields:
 #       - search_request_parameters, list of SearchRequest, by default empty list
+class SearchRequests(BaseModel):
+    search_request_parameters: list[SearchRequest] = Field(default_factory=list, description="List of search request parameters extracted from the user query.")
 
 
 def retrieve_context(user_question: str) -> list[dict[str, Any]]:
     """Extract search parameters from user query and retrieve matching users."""
     #TODO:
     # 1. Create PydanticOutputParser with `pydantic_object=SearchRequests` as `parser`
+    parser = PydanticOutputParser(pydantic_object=SearchRequests)
     # 2. Create messages array with:
     #       - use SystemMessagePromptTemplate and from template generate system message from QUERY_ANALYSIS_PROMPT
     #       - user message
+    messages = [
+        SystemMessagePromptTemplate.from_template(QUERY_ANALYSIS_PROMPT),
+        HumanMessage(content=user_question)
+    ]
     # 3. Generate `prompt`: `ChatPromptTemplate.from_messages(messages=messages).partial(format_instructions=parser.get_format_instructions())`
+    prompt = ChatPromptTemplate.from_messages(messages=messages).partial(format_instructions=parser.get_format_instructions())
     # 4. Invoke it: `(prompt | llm_client | parser).invoke({})` as `search_requests: SearchRequests` (you are using LCEL)
+    search_requests: SearchRequests = (prompt | llm | parser).invoke({})
     # 5. If `search_requests` has `search_request_parameters`:
     #       - create `requests_dict`
     #       - iterate through searched parameters and:
@@ -92,18 +120,30 @@ def retrieve_context(user_question: str) -> list[dict[str, Any]]:
     #       - print `requests_dict`
     #       - search users (**requests_dict) with `user_client`
     #       - return users that you found
+    if search_requests.search_request_parameters:
+        requests_dict = {}
+        for search_request in search_requests.search_request_parameters:
+            requests_dict[search_request.search_field.value] = search_request.search_value
+        print(f"Search parameters extracted: {requests_dict}")
+        users = user_client.search_users(**requests_dict)
+        return users
     # 6. Otherwise print 'No specific search parameters found!' and return empty array
-    raise NotImplementedError
+    else:
+        print("No specific search parameters found!")
+        return []
 
 
 def augment_prompt(user_question: str, context: list[dict[str, Any]]) -> str:
     """Combine user query with retrieved context into a formatted prompt."""
     #TODO:
     # 1. Prepare context from users JSONs in the same way as in `no_grounding.py` `join_context` method (collect as one string)
+    context_str = join_context(context)
     # 2. Make augmentation for USER_PROMPT
+    user_prompt = USER_PROMPT.format(context=context_str, query=user_question)
     # 3. print augmented prompt
+    print(f"Augmented Prompt:\n{user_prompt}\n")
     # 3. return augmented prompt
-    raise NotImplementedError
+    return user_prompt
 
 
 def generate_answer(augmented_prompt: str) -> str:
@@ -112,9 +152,14 @@ def generate_answer(augmented_prompt: str) -> str:
     # 1. Create messages array with:
     #       - SYSTEM_PROMPT
     #       - augmented_prompt
+    messages = [
+        SystemMessage(content=SYSTEM_PROMPT),
+        HumanMessage(content=augmented_prompt)
+    ]
     # 2. Generate response, use invoke method with llm_client
+    response = llm.invoke(messages)
     # 3. Return response content
-    raise NotImplementedError
+    return response.content
 
 
 def main():
@@ -126,13 +171,23 @@ def main():
 
     #TODO:
     # 1. Create infinite loop
+    while True:
     # 2. Get input from console as `user_question`
+        user_question = input("\nEnter your question about users (or 'exit' to quit): ")
+        if user_question.lower() == 'exit':
+            break
     # 3. retrieve context
+        context = retrieve_context(user_question)
     # 4. if context is present:
     #       - make augmentation
     #       - generate answer with augmented prompt
+        if context:
+            augmented_prompt = augment_prompt(user_question, context)
+            answer = generate_answer(augmented_prompt)
+            print(f"\nAssistant Answer:\n{answer}")
+            continue
     # 5. Otherwise print `No relevant information found`
-    raise NotImplementedError
+        print("No relevant information found.")
 
 
 if __name__ == "__main__":
